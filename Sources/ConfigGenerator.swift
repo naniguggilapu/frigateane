@@ -228,17 +228,21 @@ enum ConfigGenerator {
         return s
     }
 
-    /// Write config.yaml + start script to the support dir. Returns the yaml path.
+    /// Write config.yaml + start script. In ADOPT mode the user's own config
+    /// dir is bind-mounted verbatim and their config.yaml is NEVER written —
+    /// only the start script is generated. Returns the active yaml path.
     @discardableResult
     static func writeAll(_ store: ConfigStore) throws -> URL {
         let c = store.config
-        let yaml = frigateYAML(c)
-        try yaml.write(to: store.frigateConfigYAML, atomically: true, encoding: .utf8)
-        let script = startScript(c, configDir: store.frigateConfigDir.path)
+        if !store.isAdoptMode {
+            let yaml = frigateYAML(c)
+            try yaml.write(to: store.frigateConfigYAML, atomically: true, encoding: .utf8)
+        }
+        let script = startScript(c, configDir: store.activeConfigDir.path)
         try script.write(to: store.startScriptURL, atomically: true, encoding: .utf8)
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: store.startScriptURL.path)
         // ensure recordings dir exists if it's the local default
         try? FileManager.default.createDirectory(atPath: c.storagePath, withIntermediateDirectories: true)
-        return store.frigateConfigYAML
+        return store.activeConfigYAML
     }
 }

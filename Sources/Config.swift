@@ -145,6 +145,12 @@ struct AppConfig: Codable {
     var extraMounts: [String] = []       // extra "hostDir:containerDir" bind mounts
     var databasePath = ""                // Frigate database.path (adopted configs may use /db/…)
     var postStartScript = ""             // user script run after every (re)start once healthy
+    // Adopt mode: bind-mount the user's own config dir at /config VERBATIM.
+    // Copying values into a generated dir swaps the Frigate instance (new
+    // frigate.db → new admin password, lost auth/branding, silent divergence
+    // of anything the wizard doesn't model). Empty = managed/generated mode.
+    var adoptedConfigDir = ""
+    var containerSpecAdopted = false     // container inspect reuse done at least once
 
     enum CodingKeys: String, CodingKey {
         case mqtt, ha, storagePath, cameras, retentionContinuousDays, retentionEventDays
@@ -152,6 +158,7 @@ struct AppConfig: Codable {
         case launchAtLogin, autostartFrigate, resetAdminPassword, scryptedHost
         case containerCPUs, containerMemoryMB, shmSizeMB, publishedPorts
         case extraMounts, databasePath, postStartScript
+        case adoptedConfigDir, containerSpecAdopted
     }
     init() {}
     init(from d: Decoder) throws {
@@ -178,6 +185,8 @@ struct AppConfig: Codable {
         extraMounts = (try? c.decode([String].self, forKey: .extraMounts)) ?? []
         databasePath = (try? c.decode(String.self, forKey: .databasePath)) ?? ""
         postStartScript = (try? c.decode(String.self, forKey: .postStartScript)) ?? ""
+        adoptedConfigDir = (try? c.decode(String.self, forKey: .adoptedConfigDir)) ?? ""
+        containerSpecAdopted = (try? c.decode(Bool.self, forKey: .containerSpecAdopted)) ?? false
     }
 }
 
@@ -237,6 +246,21 @@ final class ConfigStore {
     var configJSONURL: URL { supportDir.appendingPathComponent("config.json") }
     var frigateConfigDir: URL { supportDir.appendingPathComponent("frigate-config", isDirectory: true) }
     var frigateConfigYAML: URL { frigateConfigDir.appendingPathComponent("config.yaml") }
+    /// The dir actually mounted at /config: the user's own dir in adopt mode,
+    /// otherwise the app-generated one.
+    var isAdoptMode: Bool { !config.adoptedConfigDir.isEmpty }
+    var activeConfigDir: URL {
+        isAdoptMode ? URL(fileURLWithPath: NSString(string: config.adoptedConfigDir).expandingTildeInPath)
+                    : frigateConfigDir
+    }
+    /// The config.yaml Frigate actually reads (adopted setups may name it .yml).
+    var activeConfigYAML: URL {
+        guard isAdoptMode else { return frigateConfigYAML }
+        let yaml = activeConfigDir.appendingPathComponent("config.yaml")
+        if FileManager.default.fileExists(atPath: yaml.path) { return yaml }
+        let yml = activeConfigDir.appendingPathComponent("config.yml")
+        return FileManager.default.fileExists(atPath: yml.path) ? yml : yaml
+    }
     var startScriptURL: URL { supportDir.appendingPathComponent("start-frigate.sh") }
 
     private init() {

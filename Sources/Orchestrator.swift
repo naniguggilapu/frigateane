@@ -272,7 +272,12 @@ final class Orchestrator {
                     if let dst = d["destination"] as? String {
                         var src = d["source"] as? String
                         if src == nil, let sd = d["source"] as? [String: Any] { src = sd["path"] as? String }
-                        if let s = src, s.hasPrefix("/"), dst.hasPrefix("/") { mounts.append((s, dst)) }
+                        // inspect emits trailing slashes ("/Users/x/frigate/config/") —
+                        // normalize so path comparisons and de-dupe work.
+                        func norm(_ p: String) -> String {
+                            p.count > 1 && p.hasSuffix("/") ? String(p.dropLast()) : p
+                        }
+                        if let s = src, s.hasPrefix("/"), dst.hasPrefix("/") { mounts.append((norm(s), norm(dst))) }
                     }
                     if let hp = (d["hostPort"] as? NSNumber)?.intValue,
                        let cp = (d["containerPort"] as? NSNumber)?.intValue {
@@ -291,8 +296,17 @@ final class Orchestrator {
                 var extras: [String] = []
                 for m in mounts {
                     switch m.dst {
-                    case "/config", "/dev/shm":
+                    case "/dev/shm":
                         break
+                    case "/config":
+                        // A manual container's /config IS the user's config dir —
+                        // bind-mount it verbatim (adopt mode) instead of swapping
+                        // in a generated copy (new frigate.db, new admin password,
+                        // lost branding). Skip if it's our own generated dir.
+                        if m.src != self.store.frigateConfigDir.path,
+                           FileManager.default.fileExists(atPath: m.src) {
+                            c.adoptedConfigDir = m.src
+                        }
                     case "/media/frigate":
                         // The existing setup's recordings live here — keep using
                         // them instead of the app-support default.
@@ -303,6 +317,7 @@ final class Orchestrator {
                 }
                 if !extras.isEmpty { c.extraMounts = Array(Set(extras)).sorted() }
             }
+            self.store.update { $0.containerSpecAdopted = true }
             let c = self.store.config
             self.log("Adopted running container spec: \(c.containerCPUs) CPU · \(c.containerMemoryMB)MB · ports \(c.publishedPorts.joined(separator: ", "))" +
                      " · storage \(c.storagePath)" +
@@ -584,12 +599,33 @@ final class Orchestrator {
 
     func startAll(_ done: @escaping (Bool) -> Void) {
         DispatchQueue.global().async {
+            // If an existing container was never inspected (e.g. app was already
+            // "configured" before the adopt logic shipped), reuse its spec NOW —
+            // before we recreate it with defaults. The old container IS the spec.
+            if !self.store.config.containerSpecAdopted,
+               Shell.which("container") != nil,
+               Shell.run("container list -a 2>/dev/null | grep -q frigate && echo y || echo n", timeout: 10).out.contains("y") {
+                let sem = DispatchSemaphore(value: 0)
+                self.adoptContainerSpec { _ in sem.signal() }
+                _ = sem.wait(timeout: .now() + 30)
+            }
+
             do { try ConfigGenerator.writeAll(self.store) }
             catch { self.log("Failed to write config: \(error)"); DispatchQueue.main.async { done(false) }; return }
-            self.log("Wrote Frigate config — \(self.store.config.cameras.count) camera(s).")
-            self.log("Config:  \(self.store.frigateConfigYAML.path)")
+            if self.store.isAdoptMode {
+                self.log("ADOPT mode: using your config dir verbatim (not modified).")
+                self.log("Config:  \(self.store.activeConfigYAML.path)")
+                if !FileManager.default.fileExists(atPath: self.store.activeConfigYAML.path) {
+                    self.log("✕ Adopted config not found: \(self.store.activeConfigYAML.path) — fix the path in Setup → Advanced.")
+                    DispatchQueue.main.async { done(false) }; return
+                }
+            } else {
+                self.log("Wrote Frigate config — \(self.store.config.cameras.count) camera(s).")
+                self.log("Config:  \(self.store.frigateConfigYAML.path)")
+            }
             self.log("Storage: \(self.store.config.storagePath)")
-            self.linkModelCache()
+            // Never touch the adopted dir — it already has its own model_cache.
+            if !self.store.isAdoptMode { self.linkModelCache() }
 
             // Database guard: refuse to start with a silently-ephemeral events DB.
             if let problem = self.databaseMountProblem() {
@@ -720,11 +756,42 @@ final class Orchestrator {
             guard Shell.which("container") != nil else {
                 self.log("container CLI missing."); DispatchQueue.main.async { done(false) }; return
             }
-            self.store.update { $0.resetAdminPassword = true }
+            // ADOPT mode: we never regenerate the user's config.yaml, so toggle
+            // reset_admin_password with a minimal in-place edit, restart, then
+            // restore the file byte-for-byte (original content kept in memory).
+            var adoptedOriginal: String? = nil
+            let adoptedYAML = self.store.activeConfigYAML
+            if self.store.isAdoptMode {
+                guard let original = try? String(contentsOf: adoptedYAML, encoding: .utf8) else {
+                    self.log("✕ Can't read adopted config: \(adoptedYAML.path)")
+                    DispatchQueue.main.async { done(false) }; return
+                }
+                adoptedOriginal = original
+                var patched: String
+                if original.contains("reset_admin_password:") {
+                    patched = original.replacingOccurrences(
+                        of: #"reset_admin_password:\s*\S+"#,
+                        with: "reset_admin_password: true",
+                        options: .regularExpression)
+                } else if original.contains("auth:") {
+                    patched = original.replacingOccurrences(
+                        of: "auth:", with: "auth:\n  reset_admin_password: true")
+                } else {
+                    patched = "auth:\n  reset_admin_password: true\n" + original
+                }
+                do { try patched.write(to: adoptedYAML, atomically: true, encoding: .utf8) }
+                catch {
+                    self.log("✕ Can't edit adopted config: \(error)")
+                    DispatchQueue.main.async { done(false) }; return
+                }
+                self.log("Temporarily set reset_admin_password in your config.yaml (will be restored).")
+            } else {
+                self.store.update { $0.resetAdminPassword = true }
+            }
             do { try ConfigGenerator.writeAll(self.store) } catch {
                 self.log("Failed to write config: \(error)"); DispatchQueue.main.async { done(false) }; return
             }
-            self.linkModelCache()
+            if !self.store.isAdoptMode { self.linkModelCache() }
             self.log("Resetting admin password — restarting Frigate…")
             _ = Shell.run("bash '\(self.store.startScriptURL.path)' 2>&1", timeout: 120)
             var up = false
@@ -744,8 +811,14 @@ final class Orchestrator {
                 Thread.sleep(forTimeInterval: 3)
             }
             // Clear the flag so the next restart doesn't reset again.
-            self.store.update { $0.resetAdminPassword = false }
-            _ = try? ConfigGenerator.writeAll(self.store)
+            if let original = adoptedOriginal {
+                // Restore the adopted config.yaml exactly as it was.
+                try? original.write(to: adoptedYAML, atomically: true, encoding: .utf8)
+                self.log("Restored your config.yaml to its original content.")
+            } else {
+                self.store.update { $0.resetAdminPassword = false }
+                _ = try? ConfigGenerator.writeAll(self.store)
+            }
             if up && !out.isEmpty {
                 self.log("New admin login:")
                 self.log(out)

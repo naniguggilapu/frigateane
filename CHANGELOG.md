@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.3.3
+
+### Fixed
+- **CRITICAL: adopt now bind-mounts YOUR config dir verbatim.** Previously the
+  app imported values into its own generated `frigate-config/` and mounted that —
+  silently swapping the Frigate instance: fresh `frigate.db` (new admin password,
+  lost auth), lost branding, and divergence of anything the wizard doesn't model
+  (`database.path`, go2rtc extras, `model_cache`). In ADOPT mode the user's dir is
+  mounted at `/config` as-is and the app NEVER writes to it; the generated dir is
+  only used for from-scratch setups. Reset-admin-password in adopt mode does a
+  minimal in-place toggle and restores the file byte-for-byte afterwards.
+- **CRITICAL: container spec reuse now actually applies on existing installs.**
+  `container inspect` adoption only ran in the first-launch import flow — an app
+  already "configured" by an earlier version kept launching 4 CPU / 4096 MB with no
+  `/db` mount. Start All now adopts the existing container's spec (mounts, CPUs,
+  memory, ports, storage, and its `/config` source → adopt mode) once, before the
+  container is ever recreated.
+- **Detector no longer blind-launches into a busy port** (also shipped in the
+  re-cut v1.3.2): checks the endpoint first, names the owning process, and explains
+  how to hand the port over instead of crash-looping "Address already in use".
+
 ## v1.3.2
 
 ### Fixed

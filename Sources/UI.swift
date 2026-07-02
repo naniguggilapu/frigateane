@@ -205,6 +205,7 @@ final class SetupWindowController: NSWindowController {
     private let dbPathF = field("", width: 280, placeholder: "(default — /config/frigate.db)")
     private let hookF = field("", width: 320, placeholder: "script run after every (re)start")
     private let mountsTV = NSTextView(frame: NSRect(x: 0, y: 0, width: 460, height: 70))
+    private let adoptDirF = field("", width: 320, placeholder: "empty = app-generated config")
 
     init() {
         let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 580),
@@ -340,6 +341,10 @@ final class SetupWindowController: NSWindowController {
         let hookChoose = NSButton(title: "Choose…", target: self, action: #selector(chooseHook)); hookChoose.bezelStyle = .rounded
         let hookRow = NSStackView(views: [hookF, hookChoose]); hookRow.spacing = 8
         return vstack([
+            label("Config source", bold: true),
+            formRow("Adopted dir", adoptDirF),
+            label("ADOPT mode: this dir is bind-mounted at /config verbatim — the app never rewrites your config.yaml (wizard camera/MQTT edits are NOT applied to it). Clear to switch to app-generated config.", secondary: true),
+            label(" "),
             label("Container resources", bold: true),
             formRow("CPUs", cpusF),
             formRow("Memory (MB)", memF),
@@ -466,6 +471,7 @@ final class SetupWindowController: NSWindowController {
         shmF.stringValue = String(c.shmSizeMB); dbPathF.stringValue = c.databasePath
         hookF.stringValue = c.postStartScript
         mountsTV.string = c.extraMounts.joined(separator: "\n")
+        adoptDirF.stringValue = c.adoptedConfigDir
         for cam in c.cameras { appendCamera(cam) }
         validateStorage()
     }
@@ -490,6 +496,7 @@ final class SetupWindowController: NSWindowController {
             c.databasePath = dbPathF.stringValue.trimmingCharacters(in: .whitespaces)
             c.postStartScript = hookF.stringValue.trimmingCharacters(in: .whitespaces)
             c.extraMounts = mountsTV.string.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            c.adoptedConfigDir = adoptDirF.stringValue.trimmingCharacters(in: .whitespaces)
             c.cameras = cameraRows.map { $0.value }
         }
     }
@@ -500,7 +507,10 @@ final class SetupWindowController: NSWindowController {
         catch { let a = NSAlert(); a.messageText = "Failed to write config: \(error)"; a.runModal(); return }
         store.update { $0.configured = true }
         let a = NSAlert(); a.messageText = "Configuration saved."
-        a.informativeText = "Frigate config written to:\n\(store.frigateConfigYAML.path)"; a.runModal()
+        a.informativeText = store.isAdoptMode
+            ? "ADOPT mode: Frigate uses your config directly:\n\(store.activeConfigYAML.path)\n(not modified by this app — wizard camera/MQTT edits apply only to app settings)"
+            : "Frigate config written to:\n\(store.frigateConfigYAML.path)"
+        a.runModal()
         onDone?(); window?.close()
     }
 }
@@ -668,14 +678,19 @@ final class DashboardWindowController: NSWindowController {
     }
     @objc private func openSetup() { (NSApp.delegate as? AppDelegate)?.showSetup() }
     @objc private func revealConfig() {
-        do { try ConfigGenerator.writeAll(store) }
-        catch { appendLog("✕ Failed to write config: \(error)\n"); return }
-        NSWorkspace.shared.activateFileViewerSelecting([store.frigateConfigYAML])
+        if !store.isAdoptMode {
+            do { try ConfigGenerator.writeAll(store) }
+            catch { appendLog("✕ Failed to write config: \(error)\n"); return }
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([store.activeConfigYAML])
     }
     @objc private func copyConfig() {
-        let yaml = ConfigGenerator.frigateYAML(store.config)
+        let yaml = store.isAdoptMode
+            ? ((try? String(contentsOf: store.activeConfigYAML, encoding: .utf8)) ?? "")
+            : ConfigGenerator.frigateYAML(store.config)
         NSPasteboard.general.clearContents(); NSPasteboard.general.setString(yaml, forType: .string)
-        appendLog("config.yaml copied to clipboard.\n")
+        appendLog(store.isAdoptMode ? "Your adopted config.yaml copied to clipboard.\n"
+                                    : "config.yaml copied to clipboard.\n")
     }
 
     private func appendLog(_ s: String) {
@@ -728,18 +743,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         a.informativeText = """
             A Frigate config was found at ~/frigate/config/config.yaml.
 
-            Importing lets this app manage the stack. Be aware: when the app \
-            starts Frigate it RECREATES the container — recording pauses during \
-            the switch and any customizations made inside the container \
+            Importing lets this app manage the stack. Your config.yaml is used \
+            AS-IS (bind-mounted, never copied or rewritten) and the running \
+            container's mounts, CPU/memory and ports are reused — so the events \
+            database, admin password, and auth all survive. Be aware: when the \
+            app starts Frigate it RECREATES the container — recording pauses \
+            during the switch and any customizations made inside the container \
             (branding, patched files) are wiped (use Setup → Advanced → \
-            post-start script to re-apply them). The app copies the running \
-            container's mounts, CPU/memory and ports so recordings and the \
-            events database are preserved.
+            post-start script to re-apply them).
             """
         a.addButton(withTitle: "Import"); a.addButton(withTitle: "Start fresh")
         guard a.runModal() == .alertFirstButtonReturn else { showSetup(); return }
         orch.importFrigateConfig(from: orch.existingConfigPath) { [weak self] _, _ in
             guard let self = self else { return }
+            // Adopt the user's config dir verbatim — a generated copy would swap
+            // the Frigate instance (new frigate.db → new admin password, lost
+            // auth/branding, silent divergence of unmodeled settings).
+            let dir = (self.orch.existingConfigPath as NSString).deletingLastPathComponent
+            ConfigStore.shared.update { $0.adoptedConfigDir = dir }
             // The old container IS the spec — copy its mounts/cpus/memory/ports
             // before anything ever recreates it with app defaults.
             self.orch.adoptContainerSpec { _ in
