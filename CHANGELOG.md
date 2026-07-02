@@ -1,5 +1,33 @@
 # Changelog
 
+## v1.3.2
+
+### Fixed
+- **Idle CPU spin (~85% of a core).** The detector pipe's `readabilityHandler` was
+  never cleared at EOF, so after the child exited GCD's fd monitor
+  (`com.apple.NSFileHandle.fd_monitoring`) re-fired it forever — 328 CPU-minutes in
+  6.4 idle hours. The handler now clears itself on EOF and is also dropped in the
+  process termination handler.
+
+### Added
+- **Persistent logging** at `~/Library/Logs/FrigateANE/app.log` (5 MB rotation, one
+  previous file kept): app launch/version, the exact `container run` command, all
+  orchestrator output, stack-status changes (only on change, not every 5s probe), and
+  engine start/stop/crash-loop events. Both post-incident debug sessions were harder
+  than needed without this.
+- **Adopt picks up the existing storage path.** Importing a manual setup now reuses
+  its recordings location: the running container's `/media/frigate` mount source
+  (via `container inspect`), or the gist's `storage` dir next to `config` as a
+  fallback — instead of defaulting to the app-support recordings folder. A storage
+  path you chose yourself is never overridden.
+
+### Verified
+- **The app's own container-launch path was exercised end-to-end on a clean machine**
+  (in v1.3.1 field testing a manual watchdog had always started the container first):
+  `/dev/shm` correctly remounted to the computed size (`df` confirms), `--cpus`/`-m`
+  honored (`container list` shows 5 / 5120 MB), and with `database.path: /db/frigate.db`
+  plus a `/db` mount, Frigate creates its DB on the host bind mount — nothing ephemeral.
+
 ## v1.3.1
 
 Fixes from a live takeover of a production 9-camera manual setup, where v1.3.0

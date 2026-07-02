@@ -698,6 +698,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var setup: SetupWindowController?
 
     func applicationDidFinishLaunching(_ note: Notification) {
+        let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        FileLog.write("app: launched v\(v) — log at \(FileLog.url.path)")
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let b = statusItem.button {
             b.image = NSImage(systemSymbolName: "eye.trianglebadge.exclamationmark", accessibilityDescription: "Frigate ANE")

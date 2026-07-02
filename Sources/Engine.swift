@@ -48,12 +48,21 @@ final class Engine {
         p.standardError = pipe
         pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
             let data = h.availableData
-            if data.isEmpty { return }
+            if data.isEmpty {
+                // EOF — the child exited. MUST clear the handler here or GCD's
+                // fd monitor re-fires it forever: this exact leak idled the GUI
+                // at ~85% of a core (v1.3.1, com.apple.NSFileHandle.fd_monitoring).
+                h.readabilityHandler = nil
+                return
+            }
             if let s = String(data: data, encoding: .utf8) {
                 DispatchQueue.main.async { self?.ingest(s) }
             }
         }
         p.terminationHandler = { [weak self] proc in
+            // Belt & braces: also drop the pipe handler on termination (EOF may
+            // never be delivered if the fd is inherited by a grandchild).
+            (proc.standardOutput as? Pipe)?.fileHandleForReading.readabilityHandler = nil
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 // A previous process's terminationHandler can fire after a new one has
@@ -61,6 +70,7 @@ final class Engine {
                 // Ignore stale callbacks so they don't clobber state for the current process.
                 guard self.process === proc else { return }
                 self.running = false
+                FileLog.write("engine: exited (status \(proc.terminationStatus))")
                 self.onLog?("\n— engine exited (\(proc.terminationStatus)) —\n")
                 self.onState?()
                 guard self.autoRestart && proc.terminationStatus != 0 else { return }
@@ -73,6 +83,7 @@ final class Engine {
                     self.rapidFailures = 0
                     self.provider = "not running"
                     self.onState?()
+                    FileLog.write("engine: crash-loop backoff — \(self.endpoint) busy? auto-restart paused")
                     self.onLog?("Detector keeps exiting immediately — is \(self.endpoint) already in use? Auto-restart paused; use “Start/Stop Detector” to retry.\n")
                     return
                 }
@@ -90,6 +101,7 @@ final class Engine {
         aneActive = false
         provider = "loading…"
         onState?()
+        FileLog.write("engine: started on \(endpoint) (pid \(p.processIdentifier))")
         onLog?("▶︎ detector started on \(endpoint)\n")
     }
 
@@ -106,6 +118,7 @@ final class Engine {
     /// exits and releases :5555 before the app terminates (never leave an
     /// orphan fighting a manual detector for the port).
     func stopAndWait(timeout: TimeInterval = 5) {
+        FileLog.write("engine: stopAndWait (app quitting or restoring manual setup)")
         autoRestart = false
         guard let p = process, p.isRunning else { running = false; return }
         p.terminate()

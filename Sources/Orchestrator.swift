@@ -87,7 +87,12 @@ final class Orchestrator {
     private let natPlistPath = "/Library/LaunchDaemons/com.frigateane.nat.plist"
     private let natConfPath  = "/etc/pf.anchors/frigateane-nat.conf"
 
-    private func log(_ s: String) { DispatchQueue.main.async { self.onProgress?(s + "\n") } }
+    private func log(_ s: String) {
+        FileLog.write(s)
+        DispatchQueue.main.async { self.onProgress?(s + "\n") }
+    }
+
+    private var lastStackSummary = ""
 
     private var networkingDir: URL { Bundle.main.resourceURL!.appendingPathComponent("networking") }
 
@@ -202,6 +207,19 @@ final class Orchestrator {
                     c.databasePath = p
                 }
                 if !cams.isEmpty { c.cameras = cams }
+                // Adopt the manual setup's storage too: the gist keeps recordings
+                // in a `storage` dir next to `config` (~/frigate/storage). Only
+                // when the app is still on its app-support default — never
+                // override a storage path the user chose.
+                let defaultStorage = self.store.supportDir.appendingPathComponent("recordings").path
+                if c.storagePath.isEmpty || c.storagePath == defaultStorage {
+                    let sibling = (((path as NSString).deletingLastPathComponent) as NSString).deletingLastPathComponent + "/storage"
+                    var isDir: ObjCBool = false
+                    if FileManager.default.fileExists(atPath: sibling, isDirectory: &isDir), isDir.boolValue {
+                        c.storagePath = sibling
+                        self.log("Using existing storage path: \(sibling)")
+                    }
+                }
             }
             self.log("Imported \(cams.count) camera(s) + MQTT/model settings from \(path).")
             if !self.store.config.databasePath.isEmpty && !self.store.config.databasePath.hasPrefix("/config") {
@@ -218,8 +236,9 @@ final class Orchestrator {
         DispatchQueue.global().async {
             let out = Shell.run("container inspect frigate 2>/dev/null", timeout: 15).out
             guard let data = out.data(using: .utf8),
-                  let root = try? JSONSerialization.jsonObject(with: data) else {
-                self.log("No running `frigate` container to inspect — keeping current resource settings.")
+                  let root = try? JSONSerialization.jsonObject(with: data),
+                  !((root as? [Any])?.isEmpty ?? false) else {
+                self.log("No `frigate` container to inspect — keeping current resource settings.")
                 DispatchQueue.main.async { done(false) }; return
             }
             var cpus: Int?, memMB: Int?
@@ -253,13 +272,23 @@ final class Orchestrator {
                 if let m = memMB, m >= 512 { c.containerMemoryMB = m }
                 if !ports.isEmpty { c.publishedPorts = ports.sorted() }
                 var extras: [String] = []
-                for m in mounts where m.dst != "/config" && m.dst != "/media/frigate" && m.dst != "/dev/shm" {
-                    extras.append("\(m.src):\(m.dst)")
+                for m in mounts {
+                    switch m.dst {
+                    case "/config", "/dev/shm":
+                        break
+                    case "/media/frigate":
+                        // The existing setup's recordings live here — keep using
+                        // them instead of the app-support default.
+                        if FileManager.default.fileExists(atPath: m.src) { c.storagePath = m.src }
+                    default:
+                        extras.append("\(m.src):\(m.dst)")
+                    }
                 }
                 if !extras.isEmpty { c.extraMounts = Array(Set(extras)).sorted() }
             }
             let c = self.store.config
             self.log("Adopted running container spec: \(c.containerCPUs) CPU · \(c.containerMemoryMB)MB · ports \(c.publishedPorts.joined(separator: ", "))" +
+                     " · storage \(c.storagePath)" +
                      (c.extraMounts.isEmpty ? "" : " · extra mounts: \(c.extraMounts.joined(separator: ", "))"))
             DispatchQueue.main.async { done(true) }
         }
@@ -447,6 +476,15 @@ final class Orchestrator {
                 st.notes.append("Ollama not installed — needed for local AI scene descriptions (https://ollama.com).")
             }
             st.detectorRunning = Shell.run("lsof -nP -iTCP:5555 2>/dev/null | grep -q LISTEN && echo yes || echo no", timeout: 8).out.contains("yes")
+            // Persist probe results — but only when something changed (probes run every 5s).
+            let summary = "stack: container=\(st.containerCLI) system=\(st.containerSystemUp) image=\(st.imagePresent) " +
+                "frigate=\(st.frigateRunning ? (st.frigateHealthy ? "healthy" : "running") : "stopped") " +
+                "cams=\(st.camerasActive)/\(st.camerasTotal) detector=\(st.detectorRunning) nat=\(st.natConfigured)"
+            if summary != self.lastStackSummary {
+                self.lastStackSummary = summary
+                FileLog.write(summary)
+                for n in st.notes { FileLog.write("note: \(n)") }
+            }
             DispatchQueue.main.async { done(st) }
         }
     }
