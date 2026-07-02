@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.3.3
+## v1.3.2
 
 ### Fixed
 - **CRITICAL: adopt now bind-mounts YOUR config dir verbatim.** Previously the
@@ -17,13 +17,6 @@
   `/db` mount. Start All now adopts the existing container's spec (mounts, CPUs,
   memory, ports, storage, and its `/config` source → adopt mode) once, before the
   container is ever recreated.
-- **Detector no longer blind-launches into a busy port** (also shipped in the
-  re-cut v1.3.2): checks the endpoint first, names the owning process, and explains
-  how to hand the port over instead of crash-looping "Address already in use".
-
-## v1.3.2
-
-### Fixed
 - **Detector no longer blind-launches into a busy port.** When something else owns
   the ZMQ endpoint (typically the manual setup's `com.frigate.detector`), the child
   bound-and-died three times ("Address already in use") before backoff paused it.
