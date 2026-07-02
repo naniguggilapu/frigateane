@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.3.3
+## v1.3.2
 
 ### Fixed
 - **Detector no longer blind-launches into a busy port.** When something else owns
@@ -10,10 +10,6 @@
   explains that coexisting is fine — plus the exact `launchctl` commands to disable
   the manual detector if you want this app to own it. Menubar shows
   "port busy (<process>)".
-
-## v1.3.2
-
-### Fixed
 - **NAT showed ✕ on working manual setups.** The dashboard only checked for this
   app's own `com.frigateane.nat.plist`; a manual install's NAT (e.g.
   `com.frigate.nat` + its pf anchor) now also counts as configured.
