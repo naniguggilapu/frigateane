@@ -33,6 +33,12 @@ enum ConfigGenerator {
         s += "  input_tensor: nchw\n  input_dtype: float\n"
         s += "  path: /config/model_cache/\(c.yolo.modelFile)\n\n"
 
+        // Preserve a custom database location (adopted manual setups often keep
+        // the events DB outside /config, e.g. /db/frigate.db — see extraMounts).
+        if !c.databasePath.isEmpty {
+            s += "database:\n  path: \(c.databasePath)\n\n"
+        }
+
         s += "ffmpeg:\n  hwaccel_args: []\n\n"
 
         // Local AI (GenAI scene descriptions via Ollama)
@@ -149,26 +155,76 @@ enum ConfigGenerator {
         return "\"\(escaped)\""
     }
 
+    /// /dev/shm size in MB. Apple `container` defaults /dev/shm to 64M, which
+    /// breaks any multi-camera setup (every ffmpeg dies: "Unable to read frames").
+    /// Auto mode uses Frigate's documented per-camera formula on the detect
+    /// resolution, with a generous per-camera floor (multi-cam rigs in practice
+    /// need far more than the formula's raw-frame minimum). Never below 256MB.
+    static func shmSizeMB(_ c: AppConfig) -> Int {
+        if c.shmSizeMB > 0 { return c.shmSizeMB }
+        let cams = c.cameras.filter { !$0.streamURL.isEmpty }
+        var formula = 40.0                               // frigate base + logs
+        for cam in cams {
+            formula += (Double(cam.detectWidth * cam.detectHeight) * 1.5 * 20 + 270_480) / 1_048_576
+        }
+        return max(256, cams.count * 128, Int(formula.rounded(.up)))
+    }
+
     /// Build the container launch script using the chosen storage path + config dir.
     static func startScript(_ c: AppConfig, configDir: String) -> String {
+        let shm = shmSizeMB(c)
         var s = "#!/bin/bash\n"
         s += "set -e\nexport PATH=\"/usr/local/bin:/usr/bin:/bin:$PATH\"\n\n"
         s += "STORAGE=\"\(c.storagePath)\"\n"
         s += "CONFIG=\"\(configDir)\"\n"
-        s += "IMAGE=\"\(c.frigateImage)\"\n\n"
+        s += "IMAGE=\"\(c.frigateImage)\"\n"
+        s += "SHM=\(shm)\n\n"
         s += "# Safety: refuse to start if the storage path is missing/unmounted\n"
         s += "if [ ! -d \"$STORAGE\" ]; then\n"
         s += "  echo \"ERROR: storage path not available: $STORAGE\" >&2\n"
         s += "  exit 3\nfi\n\n"
-        s += "container stop frigate 2>/dev/null || true\n"
+        // Extra bind mounts (adopted from a manual setup / Setup → Advanced).
+        var extraV = ""
+        for m in c.extraMounts {
+            let t = m.trimmingCharacters(in: .whitespaces)
+            guard t.contains(":"), !t.hasPrefix("#") else { continue }
+            let parts = t.split(separator: ":", maxSplits: 1).map(String.init)
+            guard parts.count == 2, parts[0].hasPrefix("/"), parts[1].hasPrefix("/") else { continue }
+            s += "if [ ! -e \"\(parts[0])\" ]; then\n"
+            s += "  echo \"ERROR: mount source missing: \(parts[0])\" >&2\n"
+            s += "  exit 4\nfi\n"
+            extraV += "  -v \"\(parts[0])\":\"\(parts[1])\" \\\n"
+        }
+        var ports = ""
+        for p in c.publishedPorts {
+            let t = p.trimmingCharacters(in: .whitespaces)
+            guard t.contains(":") else { continue }
+            ports += "-p \(t) "
+        }
+        if ports.isEmpty { ports = "-p 8971:8971 -p 8554:8554 -p 8555:8555 " }
+        s += "\ncontainer stop frigate 2>/dev/null || true\n"
         s += "container rm frigate 2>/dev/null || true\n\n"
-        s += "container run -d --name frigate -m 4096M --cap-add SYS_ADMIN \\\n"
-        s += "  --tmpfs /dev/shm:size=512m \\\n"
+        // NOTE: --tmpfs /dev/shm:size=… is silently ignored by Apple `container`
+        // (container gets the 64M default). Use --mount type=tmpfs AND remount
+        // inside after start — the remount is what reliably takes effect.
+        s += "CMD=(container run -d --name frigate --cpus \(c.containerCPUs) -m \(c.containerMemoryMB)M --cap-add SYS_ADMIN \\\n"
+        s += "  --mount \"type=tmpfs,target=/dev/shm,size=${SHM}m\" \\\n"
         s += "  -v \"$CONFIG\":/config \\\n"
         s += "  -v \"$STORAGE\":/media/frigate \\\n"
-        s += "  -p 8971:8971 -p 8554:8554 -p 8555:8555 \\\n"
-        s += "  \"$IMAGE\"\n\n"
-        s += "echo \"Frigate started — UI at http://localhost:8971\"\n"
+        s += extraV
+        s += "  \(ports)\\\n"
+        s += "  \"$IMAGE\")\n"
+        s += "echo \"+ ${CMD[*]}\"\n"          // log the exact command (diagnosability)
+        s += "\"${CMD[@]}\"\n\n"
+        s += "# Force /dev/shm to the computed size (needs SYS_ADMIN; retry while booting)\n"
+        s += "for i in 1 2 3 4 5 6; do\n"
+        s += "  if container exec frigate mount -o remount,size=${SHM}m /dev/shm 2>/dev/null; then\n"
+        s += "    echo \"/dev/shm remounted to ${SHM}m\"; break\n"
+        s += "  fi\n"
+        s += "  sleep 2\n"
+        s += "done\n"
+        s += "container exec frigate df -h /dev/shm 2>/dev/null || true\n\n"
+        s += "echo \"Frigate started — UI at https://localhost:8971\"\n"
         return s
     }
 

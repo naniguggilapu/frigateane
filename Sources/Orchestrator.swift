@@ -64,7 +64,20 @@ struct StackStatus {
     var ollamaInstalled = false
     var ollamaModelPresent = false
     var detectorRunning = false
+    var camerasTotal = 0               // from /api/stats (0 = stats unavailable)
+    var camerasActive = 0              // cameras with camera_fps > 0
+    var statsChecked = false           // whether /api/stats was reachable
     var notes: [String] = []
+}
+
+/// Deep health from Frigate's internal (unauthenticated) API on :5000,
+/// reached via `container exec` — the HTTPS UI answering 200 only proves
+/// nginx is alive, not that any camera is streaming.
+struct FrigateHealth {
+    var reachable = false
+    var totalCams = 0
+    var activeCams = 0
+    var detectorOK = false
 }
 
 final class Orchestrator {
@@ -116,9 +129,15 @@ final class Orchestrator {
     var existingConfigPath: String { NSString(string: "~/frigate/config/config.yaml").expandingTildeInPath }
     func hasExistingConfig() -> Bool { FileManager.default.fileExists(atPath: existingConfigPath) }
 
-    /// Old manual launchd agents from the gist that conflict with this app managing the stack.
-    private let oldAgents = ["com.frigate.detector", "com.frigate.watch",
-                             "com.frigate.container-ensure", "com.frigate.genaibridge"]
+    /// The ONLY launch agents the manual gist installs that actually conflict
+    /// with this app (they supervise the detector + container). Anything else
+    /// under com.frigate.* is the user's own automation — never touch it by
+    /// default (v1.3.0 swept up unrelated agents like genaibridge on one setup).
+    static let takeoverAllowlist = ["com.frigate.detector", "com.frigate.watch"]
+
+    /// Manifest of what we disabled, so it can be undone (Restore Manual Setup).
+    var undoManifestURL: URL { store.supportDir.appendingPathComponent("undo.json") }
+    var hasUndoManifest: Bool { FileManager.default.fileExists(atPath: undoManifestURL.path) }
 
     /// Import cameras / MQTT / model from an existing Frigate `config.yaml` into app settings.
     func importFrigateConfig(from path: String, _ done: @escaping (Bool, Int) -> Void) {
@@ -176,32 +195,194 @@ final class Orchestrator {
                     if let h = model["height"] as? Int { c.yolo.height = h }
                     if let p = model["path"] as? String { c.yolo.modelFile = (p as NSString).lastPathComponent }
                 }
+                // database.path outside /config means the events DB lives on a
+                // separate bind mount — ignoring it makes the DB silently
+                // ephemeral (lost on container rm). Preserve it.
+                if let db = obj["database"] as? [String: Any], let p = db["path"] as? String {
+                    c.databasePath = p
+                }
                 if !cams.isEmpty { c.cameras = cams }
             }
             self.log("Imported \(cams.count) camera(s) + MQTT/model settings from \(path).")
+            if !self.store.config.databasePath.isEmpty && !self.store.config.databasePath.hasPrefix("/config") {
+                self.log("Config keeps its database at \(self.store.config.databasePath) — a matching mount is required (adopted from the running container, or set in Setup → Advanced).")
+            }
             DispatchQueue.main.async { done(true, cams.count) }
         }
     }
 
-    /// Which old manual launch agents are currently loaded (would conflict with this app)?
-    func detectOldServices(_ done: @escaping ([String]) -> Void) {
+    /// Adopt the RUNNING container's spec (mounts, cpus, memory, published ports)
+    /// via `container inspect` — the old container IS the spec. Prevents recreating
+    /// it with app defaults (4 CPU / 4G / no /db mount) over a 6 CPU / 6G setup.
+    func adoptContainerSpec(_ done: @escaping (Bool) -> Void) {
         DispatchQueue.global().async {
-            let list = Shell.run("launchctl list 2>/dev/null", timeout: 8).out
-            let found = self.oldAgents.filter { list.contains($0) }
-            DispatchQueue.main.async { done(found) }
+            let out = Shell.run("container inspect frigate 2>/dev/null", timeout: 15).out
+            guard let data = out.data(using: .utf8),
+                  let root = try? JSONSerialization.jsonObject(with: data) else {
+                self.log("No running `frigate` container to inspect — keeping current resource settings.")
+                DispatchQueue.main.async { done(false) }; return
+            }
+            var cpus: Int?, memMB: Int?
+            var mounts: [(src: String, dst: String)] = []
+            var ports: [String] = []
+            func walk(_ any: Any) {
+                if let d = any as? [String: Any] {
+                    if let c = (d["cpus"] as? NSNumber)?.intValue, cpus == nil, c > 0 { cpus = c }
+                    for memKey in ["memoryInBytes", "memoryBytes"] {
+                        if let m = (d[memKey] as? NSNumber)?.int64Value, memMB == nil, m > 0 {
+                            memMB = Int(m / 1_048_576)
+                        }
+                    }
+                    if let dst = d["destination"] as? String {
+                        var src = d["source"] as? String
+                        if src == nil, let sd = d["source"] as? [String: Any] { src = sd["path"] as? String }
+                        if let s = src, s.hasPrefix("/"), dst.hasPrefix("/") { mounts.append((s, dst)) }
+                    }
+                    if let hp = (d["hostPort"] as? NSNumber)?.intValue,
+                       let cp = (d["containerPort"] as? NSNumber)?.intValue {
+                        ports.append("\(hp):\(cp)")
+                    }
+                    for v in d.values { walk(v) }
+                } else if let a = any as? [Any] {
+                    for v in a { walk(v) }
+                }
+            }
+            walk(root)
+            self.store.update { c in
+                if let cp = cpus { c.containerCPUs = cp }
+                if let m = memMB, m >= 512 { c.containerMemoryMB = m }
+                if !ports.isEmpty { c.publishedPorts = ports.sorted() }
+                var extras: [String] = []
+                for m in mounts where m.dst != "/config" && m.dst != "/media/frigate" && m.dst != "/dev/shm" {
+                    extras.append("\(m.src):\(m.dst)")
+                }
+                if !extras.isEmpty { c.extraMounts = Array(Set(extras)).sorted() }
+            }
+            let c = self.store.config
+            self.log("Adopted running container spec: \(c.containerCPUs) CPU · \(c.containerMemoryMB)MB · ports \(c.publishedPorts.joined(separator: ", "))" +
+                     (c.extraMounts.isEmpty ? "" : " · extra mounts: \(c.extraMounts.joined(separator: ", "))"))
+            DispatchQueue.main.async { done(true) }
         }
     }
 
-    /// Disable the old manual launch agents so this app can own the detector + stack.
-    func disableOldServices(_ done: @escaping (Bool) -> Void) {
-        DispatchQueue.global().async {
-            let uid = Shell.run("id -u", timeout: 5).out.trimmingCharacters(in: .whitespacesAndNewlines)
-            for a in self.oldAgents {
-                _ = Shell.run("launchctl bootout gui/\(uid)/\(a) 2>/dev/null; launchctl disable gui/\(uid)/\(a) 2>/dev/null; true", timeout: 8)
+    /// If the config's database.path is outside /config, there must be a bind
+    /// mount covering it — otherwise the DB lands on the container's ephemeral
+    /// disk and every event is lost on the next `container rm`.
+    func databaseMountProblem() -> String? {
+        let db = store.config.databasePath
+        guard !db.isEmpty, !db.hasPrefix("/config") else { return nil }
+        let comps = db.split(separator: "/").map(String.init)
+        guard let top = comps.first else { return nil }
+        let target = "/\(top)"
+        for m in store.config.extraMounts {
+            let parts = m.split(separator: ":", maxSplits: 1).map(String.init)
+            if parts.count == 2, target == parts[1] || db.hasPrefix(parts[1] + "/") || db == parts[1] {
+                return nil
             }
-            self.log("Disabled old manual services so the app can manage the detector + stack.")
+        }
+        return "database.path is \(db) but no mount provides \(target) — the events DB would be EPHEMERAL (wiped on container recreate). Add a mount in Setup → Advanced (e.g. /path/on/mac:\(target))."
+    }
+
+    /// All loaded com.frigate.* launch agents (excluding this app's own labels).
+    /// The caller shows these as a checkbox list — only the takeoverAllowlist
+    /// entries are checked by default; the rest are the user's own automation.
+    func detectOldServices(_ done: @escaping ([String]) -> Void) {
+        DispatchQueue.global().async {
+            let out = Shell.run("launchctl list 2>/dev/null | awk '{print $3}' | grep '^com\\.frigate\\.' || true", timeout: 8).out
+            let labels = out.split(separator: "\n").map { String($0).trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && !$0.hasPrefix("com.frigateane") }
+            // Allowlisted (default-checked) entries first, then the rest alphabetically.
+            let sorted = labels.sorted {
+                let a = Orchestrator.takeoverAllowlist.contains($0), b = Orchestrator.takeoverAllowlist.contains($1)
+                if a != b { return a }
+                return $0 < $1
+            }
+            DispatchQueue.main.async { done(sorted) }
+        }
+    }
+
+    /// Disable EXACTLY the given launch agents (explicit selection — never a
+    /// com.frigate.* sweep) and persist an undo manifest for Restore Manual Setup.
+    func disableOldServices(_ labels: [String], _ done: @escaping (Bool) -> Void) {
+        DispatchQueue.global().async {
+            guard !labels.isEmpty else { DispatchQueue.main.async { done(true) }; return }
+            let uid = Shell.run("id -u", timeout: 5).out.trimmingCharacters(in: .whitespacesAndNewlines)
+            var manifest: [[String: String]] = []
+            let agentsDir = NSString(string: "~/Library/LaunchAgents").expandingTildeInPath
+            for a in labels {
+                _ = Shell.run("launchctl bootout gui/\(uid)/\(a) 2>/dev/null; launchctl disable gui/\(uid)/\(a) 2>/dev/null; true", timeout: 8)
+                let plist = "\(agentsDir)/\(a).plist"
+                manifest.append(["label": a,
+                                 "plist": FileManager.default.fileExists(atPath: plist) ? plist : ""])
+            }
+            // Merge with any earlier manifest so repeated takeovers stay undoable.
+            if let data = try? Data(contentsOf: self.undoManifestURL),
+               let old = (try? JSONSerialization.jsonObject(with: data)) as? [[String: String]] {
+                let have = Set(manifest.compactMap { $0["label"] })
+                manifest += old.filter { !have.contains($0["label"] ?? "") }
+            }
+            if let data = try? JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted]) {
+                try? data.write(to: self.undoManifestURL)
+            }
+            self.log("Disabled \(labels.count) launch agent(s): \(labels.joined(separator: ", "))")
+            self.log("Recorded in \(self.undoManifestURL.path) — use “Restore Manual Setup” to undo.")
             DispatchQueue.main.async { done(true) }
         }
+    }
+
+    /// Undo a takeover: re-enable + bootstrap every agent recorded in the undo
+    /// manifest. (Caller should also stop this app's detector so the manual one
+    /// can bind :5555.) Removes the manifest on success.
+    func restoreManualSetup(_ done: @escaping (Bool) -> Void) {
+        DispatchQueue.global().async {
+            guard let data = try? Data(contentsOf: self.undoManifestURL),
+                  let items = (try? JSONSerialization.jsonObject(with: data)) as? [[String: String]],
+                  !items.isEmpty else {
+                self.log("Nothing to restore — no takeover manifest found.")
+                DispatchQueue.main.async { done(false) }; return
+            }
+            let uid = Shell.run("id -u", timeout: 5).out.trimmingCharacters(in: .whitespacesAndNewlines)
+            for it in items {
+                guard let label = it["label"], !label.isEmpty else { continue }
+                _ = Shell.run("launchctl enable gui/\(uid)/\(label) 2>/dev/null; true", timeout: 8)
+                if let plist = it["plist"], !plist.isEmpty {
+                    _ = Shell.run("launchctl bootstrap gui/\(uid) '\(plist)' 2>/dev/null || launchctl kickstart gui/\(uid)/\(label) 2>/dev/null; true", timeout: 8)
+                } else {
+                    _ = Shell.run("launchctl kickstart gui/\(uid)/\(label) 2>/dev/null; true", timeout: 8)
+                }
+                self.log("Re-enabled \(label)")
+            }
+            try? FileManager.default.removeItem(at: self.undoManifestURL)
+            self.log("✓ Manual setup restored (\(items.count) agent(s)). This app's detector was stopped so the manual one can own :5555.")
+            DispatchQueue.main.async { done(true) }
+        }
+    }
+
+    // MARK: deep health (past nginx)
+
+    /// Frigate's internal unauthenticated API (:5000) via `container exec` —
+    /// no admin credentials needed, and it reflects real pipeline state.
+    func frigateStats() -> FrigateHealth {
+        var h = FrigateHealth()
+        let out = Shell.run("container exec frigate curl -s --max-time 6 http://127.0.0.1:5000/api/stats 2>/dev/null", timeout: 15).out
+        guard let start = out.firstIndex(of: "{"),
+              let data = String(out[start...]).data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return h }
+        h.reachable = true
+        if let cams = obj["cameras"] as? [String: Any] {
+            h.totalCams = cams.count
+            for (_, v) in cams {
+                if let d = v as? [String: Any],
+                   let fps = (d["camera_fps"] as? NSNumber)?.doubleValue, fps > 0 { h.activeCams += 1 }
+            }
+        }
+        if let dets = obj["detectors"] as? [String: Any] {
+            for (_, v) in dets {
+                if let d = v as? [String: Any],
+                   let spd = (d["inference_speed"] as? NSNumber)?.doubleValue, spd > 0 { h.detectorOK = true }
+            }
+        }
+        return h
     }
 
     // MARK: detection
@@ -243,8 +424,20 @@ final class Orchestrator {
                         .out.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !code.isEmpty && code != "000" { url = "https://\(host):8971"; ok = true; break }
                 }
-                st.frigateHealthy = ok
                 st.frigateURL = url
+                // A 200 from the UI only proves nginx is up — v1.3.0 reported
+                // "healthy" for 40 minutes while every camera was down. Check
+                // the real pipeline via /api/stats.
+                let h = self.frigateStats()
+                st.statsChecked = h.reachable
+                st.camerasTotal = h.totalCams
+                st.camerasActive = h.activeCams
+                if h.reachable && h.totalCams > 0 && h.activeCams == 0 {
+                    st.frigateHealthy = false
+                    st.notes.append("Frigate UI answers but ALL \(h.totalCams) cameras report 0 fps — ffmpeg is failing (check /dev/shm size, camera URLs, NAT).")
+                } else {
+                    st.frigateHealthy = ok
+                }
             }
             if Shell.which("ollama") != nil {
                 st.ollamaInstalled = true
@@ -343,6 +536,12 @@ final class Orchestrator {
             self.log("Storage: \(self.store.config.storagePath)")
             self.linkModelCache()
 
+            // Database guard: refuse to start with a silently-ephemeral events DB.
+            if let problem = self.databaseMountProblem() {
+                self.log("✕ \(problem)")
+                DispatchQueue.main.async { done(false) }; return
+            }
+
             // Storage guard
             if !FileManager.default.fileExists(atPath: self.store.config.storagePath) {
                 self.log("✕ Storage path not available: \(self.store.config.storagePath). Fix it in Setup → Storage.")
@@ -392,6 +591,40 @@ final class Orchestrator {
                 let pw = Shell.run("container logs frigate 2>&1 | grep -iE 'user: admin|password: ' | tail -6", timeout: 12)
                     .out.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !pw.isEmpty { self.log("Admin login (first start):"); self.log(pw) }
+
+                // Post-start hook: recreating the container wipes any in-container
+                // customizations (branding, patched html) — let the user re-apply
+                // them automatically after every (re)start.
+                let hook = self.store.config.postStartScript.trimmingCharacters(in: .whitespaces)
+                if !hook.isEmpty {
+                    if FileManager.default.fileExists(atPath: NSString(string: hook).expandingTildeInPath) {
+                        self.log("Running post-start script: \(hook)")
+                        let hr = Shell.run("bash '\(NSString(string: hook).expandingTildeInPath)' 2>&1", timeout: 180)
+                        self.log(String(hr.out.suffix(500)))
+                        self.log(hr.code == 0 ? "✓ post-start script finished." : "⚠︎ post-start script exited \(hr.code).")
+                    } else {
+                        self.log("⚠︎ post-start script not found: \(hook)")
+                    }
+                }
+
+                // Deep verification: give the cameras ~30s, then check the real
+                // pipeline instead of trusting nginx's 200.
+                self.log("Verifying camera pipeline (/api/stats)…")
+                var h = FrigateHealth()
+                for _ in 0..<6 {
+                    Thread.sleep(forTimeInterval: 5)
+                    h = self.frigateStats()
+                    if h.reachable && h.activeCams > 0 { break }
+                }
+                if h.reachable {
+                    if h.totalCams > 0 && h.activeCams == 0 {
+                        self.log("⚠︎ ALL \(h.totalCams) cameras report 0 fps — ffmpeg is failing. Check /dev/shm (log above), camera URLs, NAT.")
+                    } else {
+                        self.log("✓ cameras \(h.activeCams)/\(h.totalCams) streaming · detector \(h.detectorOK ? "inferring" : "no inference yet")")
+                    }
+                } else {
+                    self.log("⚠︎ /api/stats not reachable yet — cameras may still be starting.")
+                }
             } else {
                 self.log("⚠︎ Frigate did not report running within 30s — check logs above.")
             }

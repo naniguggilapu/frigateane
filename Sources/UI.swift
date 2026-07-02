@@ -198,6 +198,13 @@ final class SetupWindowController: NSWindowController {
     private let retEvent = field("30", width: 60)
     private var cameraRows: [CameraRow] = []
     private let camerasStack = NSStackView()
+    // Advanced (container resources + adopted-setup extras)
+    private let cpusF = field("4", width: 60)
+    private let memF = field("4096", width: 80)
+    private let shmF = field("0", width: 80)
+    private let dbPathF = field("", width: 280, placeholder: "(default — /config/frigate.db)")
+    private let hookF = field("", width: 320, placeholder: "script run after every (re)start")
+    private let mountsTV = NSTextView(frame: NSRect(x: 0, y: 0, width: 460, height: 70))
 
     init() {
         let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 580),
@@ -217,6 +224,7 @@ final class SetupWindowController: NSWindowController {
         tabs.addTabViewItem(tab("Cameras", camerasView()))
         tabs.addTabViewItem(tab("Models", modelsView()))
         tabs.addTabViewItem(tab("Startup", startupView()))
+        tabs.addTabViewItem(tab("Advanced", advancedView()))
 
         let save = NSButton(title: "Save & Generate Config", target: self, action: #selector(saveTapped))
         save.bezelStyle = .rounded; save.keyEquivalent = "\r"
@@ -323,6 +331,35 @@ final class SetupWindowController: NSWindowController {
             label("Auto-start runs the detector and (if the container runtime is present) Frigate when the app launches.", secondary: true),
         ])
     }
+    private func advancedView() -> NSView {
+        mountsTV.font = .monospacedSystemFont(ofSize: 11, weight: .regular); mountsTV.isRichText = false
+        let mountsScroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 460, height: 70))
+        mountsScroll.documentView = mountsTV; mountsScroll.hasVerticalScroller = true; mountsScroll.borderType = .bezelBorder
+        mountsScroll.heightAnchor.constraint(equalToConstant: 70).isActive = true
+        mountsScroll.widthAnchor.constraint(equalToConstant: 460).isActive = true
+        let hookChoose = NSButton(title: "Choose…", target: self, action: #selector(chooseHook)); hookChoose.bezelStyle = .rounded
+        let hookRow = NSStackView(views: [hookF, hookChoose]); hookRow.spacing = 8
+        return vstack([
+            label("Container resources", bold: true),
+            formRow("CPUs", cpusF),
+            formRow("Memory (MB)", memF),
+            formRow("/dev/shm (MB)", { let s = NSStackView(views: [shmF, label("0 = auto from cameras (Apple container's 64M default breaks multi-cam)", secondary: true)]); s.spacing = 8; return s }()),
+            label(" "),
+            label("Adopted-setup extras", bold: true),
+            formRow("Database path", dbPathF),
+            label("If the Frigate database lives outside /config (e.g. /db/frigate.db), add a matching mount below or events are LOST on every container recreate.", secondary: true),
+            formRow("Extra mounts", mountsScroll),
+            label("One per line: /path/on/mac:/path/in/container", secondary: true),
+            label(" "),
+            label("Post-start script", bold: true),
+            label("Container recreates wipe in-container changes (custom branding, patched files). This script runs after every (re)start to re-apply them.", secondary: true),
+            formRow("Script", hookRow),
+        ])
+    }
+    @objc private func chooseHook() {
+        let p = NSOpenPanel(); p.canChooseFiles = true; p.canChooseDirectories = false; p.allowsMultipleSelection = false
+        if p.runModal() == .OK, let url = p.url { hookF.stringValue = url.path }
+    }
 
     // actions
     @objc private func testMQTT() {
@@ -425,6 +462,10 @@ final class SetupWindowController: NSWindowController {
         aiEnable.state = c.localAI.enabled ? .on : .off; aiBase.stringValue = c.localAI.baseURL; aiModel.stringValue = c.localAI.model
         loginCheck.state = (c.launchAtLogin || LoginItem.isEnabled) ? .on : .off
         autostartCheck.state = c.autostartFrigate ? .on : .off
+        cpusF.stringValue = String(c.containerCPUs); memF.stringValue = String(c.containerMemoryMB)
+        shmF.stringValue = String(c.shmSizeMB); dbPathF.stringValue = c.databasePath
+        hookF.stringValue = c.postStartScript
+        mountsTV.string = c.extraMounts.joined(separator: "\n")
         for cam in c.cameras { appendCamera(cam) }
         validateStorage()
     }
@@ -443,6 +484,12 @@ final class SetupWindowController: NSWindowController {
             c.yolo.width = Int(yoloW.stringValue) ?? 320; c.yolo.height = Int(yoloH.stringValue) ?? 320
             c.localAI.enabled = aiEnable.state == .on; c.localAI.baseURL = aiBase.stringValue; c.localAI.model = aiModel.stringValue
             c.launchAtLogin = loginCheck.state == .on; c.autostartFrigate = autostartCheck.state == .on
+            c.containerCPUs = max(1, Int(cpusF.stringValue) ?? 4)
+            c.containerMemoryMB = max(1024, Int(memF.stringValue) ?? 4096)
+            c.shmSizeMB = max(0, Int(shmF.stringValue) ?? 0)
+            c.databasePath = dbPathF.stringValue.trimmingCharacters(in: .whitespaces)
+            c.postStartScript = hookF.stringValue.trimmingCharacters(in: .whitespaces)
+            c.extraMounts = mountsTV.string.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             c.cameras = cameraRows.map { $0.value }
         }
     }
@@ -469,6 +516,7 @@ final class DashboardWindowController: NSWindowController {
     private let spark = Sparkline()
     private var timer: Timer?
     private var detecting = false        // guard against overlapping stack probes
+    private var warnedDegraded = false   // log the all-cameras-down warning once per episode
 
     init(engine: Engine) {
         self.engine = engine
@@ -500,10 +548,11 @@ final class DashboardWindowController: NSWindowController {
         let resetPw = NSButton(title: "Reset Admin Password", target: self, action: #selector(resetPw))
         let backup = NSButton(title: "Backup Config…", target: self, action: #selector(backupConfig))
         let restore = NSButton(title: "Restore Config…", target: self, action: #selector(restoreConfig))
-        for b in [startAll, stop, openUI, setup, detToggle, netInstall, reveal, copyCfg, installRuntime, showPw, resetPw, backup, restore] { b.bezelStyle = .rounded }
+        let restoreManual = NSButton(title: "Restore Manual Setup", target: self, action: #selector(restoreManualSetup))
+        for b in [startAll, stop, openUI, setup, detToggle, netInstall, reveal, copyCfg, installRuntime, showPw, resetPw, backup, restore, restoreManual] { b.bezelStyle = .rounded }
         let controls = NSStackView(views: [startAll, stop, detToggle, openUI]); controls.spacing = 10
         let controls2 = NSStackView(views: [installRuntime, netInstall, reveal, copyCfg, setup]); controls2.spacing = 10
-        let controls3 = NSStackView(views: [showPw, resetPw, backup, restore]); controls3.spacing = 10
+        let controls3 = NSStackView(views: [showPw, resetPw, backup, restore, restoreManual]); controls3.spacing = 10
 
         spark.translatesAutoresizingMaskIntoConstraints = false
         spark.heightAnchor.constraint(equalToConstant: 44).isActive = true
@@ -545,9 +594,26 @@ final class DashboardWindowController: NSWindowController {
             parts.append("container: \(st.containerCLI ? (st.containerVersion ?? "✓") : "✕")")
             parts.append("NAT: \(st.natConfigured ? "✓" : "✕")")
             parts.append("image: \(st.imagePresent ? "✓" : "✕")")
-            parts.append("frigate: \(st.frigateRunning ? (st.frigateHealthy ? "healthy" : "running") : "stopped")")
+            if st.frigateRunning {
+                if st.statsChecked && st.camerasTotal > 0 {
+                    // Deep health: nginx answering ≠ healthy. Surface camera fps.
+                    let cams = "cams \(st.camerasActive)/\(st.camerasTotal)"
+                    parts.append(st.camerasActive == 0
+                                 ? "frigate: ⚠️ DEGRADED (\(cams) — no video!)"
+                                 : "frigate: \(st.frigateHealthy ? "healthy" : "running") · \(cams)")
+                } else {
+                    parts.append("frigate: \(st.frigateHealthy ? "healthy" : "running")")
+                }
+            } else {
+                parts.append("frigate: stopped")
+            }
             if self.store.config.localAI.enabled { parts.append("ollama: \(st.ollamaInstalled ? "✓" : "✕")") }
             self.stackLabel.stringValue = "stack — " + parts.joined(separator: "  ·  ")
+            let degraded = st.frigateRunning && st.statsChecked && st.camerasTotal > 0 && st.camerasActive == 0
+            if degraded && !self.warnedDegraded {
+                for n in st.notes where n.contains("0 fps") { self.appendLog("⚠︎ \(n)\n") }
+            }
+            self.warnedDegraded = degraded
         }
     }
     var store: ConfigStore { ConfigStore.shared }
@@ -590,6 +656,15 @@ final class DashboardWindowController: NSWindowController {
                 appendLog("✓ Config restored from \(url.lastPathComponent). Open Setup to review, then Start All.\n")
             } else { appendLog("✕ Restore failed — not a valid config file.\n") }
         }
+    }
+    @objc private func restoreManualSetup() {
+        let a = NSAlert(); a.messageText = "Restore the manual setup?"
+        a.informativeText = "Re-enables every launch agent this app disabled during takeover (recorded in its undo manifest) and stops this app's detector so the manual one can own port 5555. Frigate itself is left running."
+        a.addButton(withTitle: "Restore"); a.addButton(withTitle: "Cancel")
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        engine.stopAndWait()
+        appendLog("Restoring manual setup…\n")
+        orch.restoreManualSetup { [weak self] _ in self?.refreshStack() }
     }
     @objc private func openSetup() { (NSApp.delegate as? AppDelegate)?.showSetup() }
     @objc private func revealConfig() {
@@ -648,20 +723,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func offerImportExistingSetup() {
         let a = NSAlert()
         a.messageText = "Existing Frigate setup found"
-        a.informativeText = "A Frigate config was found at ~/frigate/config/config.yaml. Import your cameras and settings so you can manage everything from this app?"
+        a.informativeText = """
+            A Frigate config was found at ~/frigate/config/config.yaml.
+
+            Importing lets this app manage the stack. Be aware: when the app \
+            starts Frigate it RECREATES the container — recording pauses during \
+            the switch and any customizations made inside the container \
+            (branding, patched files) are wiped (use Setup → Advanced → \
+            post-start script to re-apply them). The app copies the running \
+            container's mounts, CPU/memory and ports so recordings and the \
+            events database are preserved.
+            """
         a.addButton(withTitle: "Import"); a.addButton(withTitle: "Start fresh")
         guard a.runModal() == .alertFirstButtonReturn else { showSetup(); return }
         orch.importFrigateConfig(from: orch.existingConfigPath) { [weak self] _, _ in
-            self?.showSetup()
-            self?.orch.detectOldServices { found in
-                guard let self = self, !found.isEmpty else { return }
-                let b = NSAlert()
-                b.messageText = "Disable old manual services?"
-                b.informativeText = "These launch agents from the manual setup are still running and will fight this app for the detector:\n\n\(found.joined(separator: ", "))\n\nDisable them so this app can manage the stack?"
-                b.addButton(withTitle: "Disable"); b.addButton(withTitle: "Keep")
-                if b.runModal() == .alertFirstButtonReturn { self.orch.disableOldServices { _ in } }
+            guard let self = self else { return }
+            // The old container IS the spec — copy its mounts/cpus/memory/ports
+            // before anything ever recreates it with app defaults.
+            self.orch.adoptContainerSpec { _ in
+                self.showSetup()
+                self.orch.detectOldServices { found in
+                    guard !found.isEmpty else { return }
+                    self.offerDisableServices(found)
+                }
             }
         }
+    }
+
+    /// Checkbox list of com.frigate.* launch agents. Only the gist's own
+    /// detector/watchdog are checked by default — everything else is the
+    /// user's automation and must be opted into explicitly (v1.3.0 disabled
+    /// unrelated agents and left the system unsupervised).
+    private func offerDisableServices(_ labels: [String]) {
+        let b = NSAlert()
+        b.messageText = "Disable conflicting launch agents?"
+        b.informativeText = """
+            These com.frigate.* launch agents are loaded. Only the manual \
+            setup's detector and watchdog conflict with this app — they are \
+            pre-checked. Leave anything else unchecked unless you know it \
+            belongs to the manual Frigate stack.
+
+            Everything disabled is recorded and can be undone later via \
+            “Restore Manual Setup” in the dashboard/menubar.
+            """
+        var checks: [NSButton] = []
+        let stack = NSStackView(); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 4
+        for l in labels {
+            let cb = NSButton(checkboxWithTitle: l, target: nil, action: nil)
+            cb.state = Orchestrator.takeoverAllowlist.contains(l) ? .on : .off
+            checks.append(cb); stack.addArrangedSubview(cb)
+        }
+        stack.frame = NSRect(x: 0, y: 0, width: 420, height: CGFloat(labels.count * 22 + 8))
+        b.accessoryView = stack
+        b.addButton(withTitle: "Disable Selected"); b.addButton(withTitle: "Keep All")
+        guard b.runModal() == .alertFirstButtonReturn else { return }
+        let selected = checks.filter { $0.state == .on }.map { $0.title }
+        orch.disableOldServices(selected) { _ in }
     }
 
     func showSetup() {
@@ -684,6 +801,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         m.addItem(.separator())
         add(m, "Dashboard", #selector(menuDashboard)); add(m, "Setup…", #selector(menuSetup))
         add(m, engine.running ? "Stop Detector" : "Start Detector", #selector(menuToggle))
+        if orch.hasUndoManifest { add(m, "Restore Manual Setup", #selector(menuRestoreManual)) }
         m.addItem(.separator())
         add(m, "Quit", #selector(menuQuit), key: "q")
         statusItem.menu = m
@@ -695,8 +813,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func menuDashboard() { showDashboard() }
     @objc func menuSetup() { showSetup() }
     @objc func menuToggle() { engine.running ? engine.stop() : engine.start() }
-    @objc func menuQuit() { engine.autoRestart = false; engine.stop(); NSApp.terminate(nil) }
+    @objc func menuRestoreManual() {
+        engine.stopAndWait()
+        orch.restoreManualSetup { _ in }
+    }
+    // Quit must actually reap the child detector so :5555 is released — never
+    // leave an orphan fighting a manual detector for the port.
+    @objc func menuQuit() { engine.stopAndWait(); NSApp.terminate(nil) }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { false }
-    func applicationWillTerminate(_ note: Notification) { engine.autoRestart = false; engine.stop() }
+    func applicationWillTerminate(_ note: Notification) { engine.stopAndWait() }
 }

@@ -102,6 +102,19 @@ final class Engine {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.autoRestart = prev }
     }
 
+    /// Synchronous stop for app quit: make sure the child detector actually
+    /// exits and releases :5555 before the app terminates (never leave an
+    /// orphan fighting a manual detector for the port).
+    func stopAndWait(timeout: TimeInterval = 5) {
+        autoRestart = false
+        guard let p = process, p.isRunning else { running = false; return }
+        p.terminate()
+        let deadline = Date().addingTimeInterval(timeout)
+        while p.isRunning && Date() < deadline { usleep(100_000) }
+        if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+        running = false
+    }
+
     private func ingest(_ chunk: String) {
         onLog?(chunk)
         for raw in chunk.split(separator: "\n") {

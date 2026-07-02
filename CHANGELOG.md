@@ -1,5 +1,51 @@
 # Changelog
 
+## v1.3.1
+
+Fixes from a live takeover of a production 9-camera manual setup, where v1.3.0
+recreated the container with app defaults and took the NVR down while reporting
+"healthy". If you use "adopt existing setup", update.
+
+### Fixed
+- **CRITICAL: `/dev/shm` was 64M** — Apple `container` silently ignores
+  `--tmpfs /dev/shm:size=…`, so every camera's ffmpeg died ("Unable to read frames")
+  with zero video/recording. The container now launches with
+  `--mount type=tmpfs,target=/dev/shm,size=<N>m` **and** remounts `/dev/shm` to the
+  computed size inside the container after start. Size is auto-computed from camera
+  count/resolution (≥128 MB per camera, ≥256 MB total) and can be overridden in
+  **Setup → Advanced**.
+- **CRITICAL: adopted `database.path` was ignored** — configs storing the events DB
+  outside `/config` (e.g. `/db/frigate.db`) got a fresh DB on the container's
+  ephemeral disk; all events were lost on the next recreate. Import now reads
+  `database:`, the generated config preserves it, and **Start refuses to run** if no
+  mount covers the database directory.
+- **Adopt now reuses the running container's spec** — `container inspect` copies its
+  bind mounts, CPUs, memory, and published ports verbatim instead of replacing a
+  6 CPU / 6 GB container with 4 CPU / 4 GB defaults. CPUs/memory are editable in
+  **Setup → Advanced**.
+- **Conflict cleanup is now an explicit allowlist** — v1.3.0 swept up *unrelated*
+  `com.frigate.*` launch agents (GenAI bridges, sync jobs…). Only
+  `com.frigate.detector` and `com.frigate.watch` are pre-checked; everything else is
+  shown in a checkbox list, default **off**. Every agent disabled is recorded in an
+  undo manifest.
+- **Health check looks past nginx** — a 200 from the UI only proves nginx is alive;
+  the dashboard showed green while all cameras were down for ~40 minutes. The app now
+  polls Frigate's internal `/api/stats` (via `container exec`, no credentials needed)
+  and shows `cams N/M`, flagging **DEGRADED** when all cameras report 0 fps.
+- **App quit reaps the child detector** and releases `:5555` before exiting (no
+  orphan fighting a manual detector for the port).
+
+### Added
+- **Restore Manual Setup** (dashboard button + menubar item) — re-enables every launch
+  agent the takeover disabled (from the undo manifest) and stops the app's detector,
+  so quitting the app never strands the system without a supervisor.
+- **Post-start script** (Setup → Advanced) — container recreates wipe in-container
+  customizations (custom branding, patched web UI). An optional user script now runs
+  after every (re)start once Frigate is healthy, to re-apply them.
+- **The exact `container run` command is logged** on every start, and the takeover
+  dialog now says plainly that the container will be **recreated** (recording pause,
+  in-container changes lost) instead of just "manage the stack".
+
 ## v1.3.0
 
 ### Added

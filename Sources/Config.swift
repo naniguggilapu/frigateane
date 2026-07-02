@@ -137,11 +137,21 @@ struct AppConfig: Codable {
     var autostartFrigate = false
     var resetAdminPassword = false       // one-shot: makes Frigate reset the admin pw on next start
     var scryptedHost = ""                // optional Scrypted host for rebroadcast links
+    // container resources + adopted-setup extras (v1.3.1)
+    var containerCPUs = 4                // --cpus for the Frigate container
+    var containerMemoryMB = 4096         // -m for the Frigate container
+    var shmSizeMB = 0                    // /dev/shm size in MB; 0 = auto from cameras
+    var publishedPorts = ["8971:8971", "8554:8554", "8555:8555"]
+    var extraMounts: [String] = []       // extra "hostDir:containerDir" bind mounts
+    var databasePath = ""                // Frigate database.path (adopted configs may use /db/…)
+    var postStartScript = ""             // user script run after every (re)start once healthy
 
     enum CodingKeys: String, CodingKey {
         case mqtt, ha, storagePath, cameras, retentionContinuousDays, retentionEventDays
         case yolo, localAI, detectorEndpoint, frigateImage, configured
         case launchAtLogin, autostartFrigate, resetAdminPassword, scryptedHost
+        case containerCPUs, containerMemoryMB, shmSizeMB, publishedPorts
+        case extraMounts, databasePath, postStartScript
     }
     init() {}
     init(from d: Decoder) throws {
@@ -161,6 +171,13 @@ struct AppConfig: Codable {
         autostartFrigate = (try? c.decode(Bool.self, forKey: .autostartFrigate)) ?? false
         resetAdminPassword = (try? c.decode(Bool.self, forKey: .resetAdminPassword)) ?? false
         scryptedHost = (try? c.decode(String.self, forKey: .scryptedHost)) ?? ""
+        containerCPUs = (try? c.decode(Int.self, forKey: .containerCPUs)) ?? 4
+        containerMemoryMB = (try? c.decode(Int.self, forKey: .containerMemoryMB)) ?? 4096
+        shmSizeMB = (try? c.decode(Int.self, forKey: .shmSizeMB)) ?? 0
+        publishedPorts = (try? c.decode([String].self, forKey: .publishedPorts)) ?? ["8971:8971", "8554:8554", "8555:8555"]
+        extraMounts = (try? c.decode([String].self, forKey: .extraMounts)) ?? []
+        databasePath = (try? c.decode(String.self, forKey: .databasePath)) ?? ""
+        postStartScript = (try? c.decode(String.self, forKey: .postStartScript)) ?? ""
     }
 }
 
