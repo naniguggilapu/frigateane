@@ -741,6 +741,67 @@ final class Orchestrator {
         }
     }
 
+    // MARK: uninstall
+
+    /// Symmetric teardown. Always: restore any taken-over manual agents (undo
+    /// manifest), then optionally remove the container, NAT daemon, settings,
+    /// and recordings. The caller stops the detector first and moves the app
+    /// to the Trash + removes the login item after.
+    func uninstall(removeContainer: Bool, removeNAT: Bool, removeSettings: Bool,
+                   removeStorage: Bool, _ done: @escaping (Bool) -> Void) {
+        DispatchQueue.global().async {
+            FileLog.write("uninstall: begin (container=\(removeContainer) nat=\(removeNAT) settings=\(removeSettings) storage=\(removeStorage))")
+
+            // 1. Never strand the system unsupervised — put the manual setup back.
+            if self.hasUndoManifest {
+                let sem = DispatchSemaphore(value: 0)
+                self.restoreManualSetup { _ in sem.signal() }
+                _ = sem.wait(timeout: .now() + 60)
+            }
+
+            // 2. Frigate container
+            if removeContainer && Shell.which("container") != nil {
+                _ = Shell.run("container stop frigate 2>/dev/null; container rm frigate 2>/dev/null; true", timeout: 60)
+                self.log("Removed the Frigate container.")
+            }
+
+            // 3. NAT daemon (this app's own com.frigateane.nat only — never a
+            //    manual stack's networking)
+            if removeNAT && FileManager.default.fileExists(atPath: self.natPlistPath) {
+                let script = [
+                    "launchctl bootout system '\(self.natPlistPath)' 2>/dev/null || true",
+                    "rm -f '\(self.natPlistPath)' '\(self.natConfPath)'",
+                    "echo removed",
+                ].joined(separator: "; ")
+                let r = Shell.runAdmin(script)
+                self.log(r.out.contains("removed") ? "Removed NAT networking daemon." : "⚠︎ NAT removal cancelled/failed — remove later with: sudo launchctl bootout system \(self.natPlistPath) && sudo rm \(self.natPlistPath) \(self.natConfPath)")
+            }
+
+            // 4. Recordings (opt-in — this is the user's footage)
+            if removeStorage {
+                let p = self.store.config.storagePath
+                if !p.isEmpty, FileManager.default.fileExists(atPath: p) {
+                    try? FileManager.default.removeItem(atPath: p)
+                    self.log("Deleted recordings storage: \(p)")
+                }
+            }
+
+            // 5. Settings: keychain secrets + app-support dir (config.json,
+            //    generated frigate-config, start script, undo manifest)
+            if removeSettings {
+                Keychain.set(account: "mqtt", value: "")
+                for cam in self.store.config.cameras {
+                    Keychain.set(account: "cam-\(cam.id.uuidString)", value: "")
+                }
+                try? FileManager.default.removeItem(at: self.store.supportDir)
+                self.log("Removed app settings + keychain secrets.")
+            }
+
+            FileLog.write("uninstall: done — moving app to Trash")
+            DispatchQueue.main.async { done(true) }
+        }
+    }
+
     func installOllamaModel(_ done: @escaping (Bool) -> Void) {
         DispatchQueue.global().async {
             guard Shell.which("ollama") != nil else {

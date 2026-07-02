@@ -805,6 +805,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         add(m, engine.running ? "Stop Detector" : "Start Detector", #selector(menuToggle))
         if orch.hasUndoManifest { add(m, "Restore Manual Setup", #selector(menuRestoreManual)) }
         m.addItem(.separator())
+        add(m, "About Frigate ANE…", #selector(menuAbout))
+        add(m, "Uninstall…", #selector(menuUninstall))
+        m.addItem(.separator())
         add(m, "Quit", #selector(menuQuit), key: "q")
         statusItem.menu = m
         if let b = statusItem.button { b.title = engine.running ? String(format: " %.0f", engine.fps) : "" }
@@ -818,6 +821,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func menuRestoreManual() {
         engine.stopAndWait()
         orch.restoreManualSetup { _ in }
+    }
+
+    @objc func menuAbout() {
+        let v = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let b = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        let a = NSAlert()
+        a.messageText = "Frigate ANE Detector \(v) (build \(b))"
+        a.informativeText = """
+            Frigate NVR on Apple Silicon — object detection on the Neural Engine.
+
+            One app runs the whole stack: Frigate in Apple `container`, a bundled \
+            Python ONNX detector on the ANE (ZMQ :5555), config generation, \
+            networking, and health monitoring.
+
+            MIT licensed. Detector derived from apple-silicon-detector — thank you!
+            Log file: ~/Library/Logs/FrigateANE/app.log
+            """
+        a.addButton(withTitle: "OK")
+        a.addButton(withTitle: "GitHub")
+        a.addButton(withTitle: "Changelog")
+        NSApp.activate(ignoringOtherApps: true)
+        switch a.runModal() {
+        case .alertSecondButtonReturn:
+            NSWorkspace.shared.open(URL(string: "https://github.com/naniguggilapu/frigateane")!)
+        case .alertThirdButtonReturn:
+            NSWorkspace.shared.open(URL(string: "https://github.com/naniguggilapu/frigateane/blob/main/CHANGELOG.md")!)
+        default: break
+        }
+    }
+
+    @objc func menuUninstall() {
+        let a = NSAlert()
+        a.messageText = "Uninstall Frigate ANE Detector?"
+        a.informativeText = """
+            This will: stop the detector, re-enable any manual launch agents \
+            this app disabled (undo manifest), remove the login item, and move \
+            the app to the Trash. Choose what else to remove:
+            """
+        let cbContainer = NSButton(checkboxWithTitle: "Stop & remove the Frigate container", target: nil, action: nil)
+        cbContainer.state = .on
+        let cbNAT = NSButton(checkboxWithTitle: "Remove NAT networking daemon (admin prompt)", target: nil, action: nil)
+        cbNAT.state = .on
+        let cbSettings = NSButton(checkboxWithTitle: "Delete app settings (config + keychain secrets)", target: nil, action: nil)
+        cbSettings.state = .on
+        let storage = ConfigStore.shared.config.storagePath
+        let cbStorage = NSButton(checkboxWithTitle: "Delete recordings storage (\(storage))", target: nil, action: nil)
+        cbStorage.state = .off        // the user's footage — opt-in only
+        let stack = NSStackView(views: [cbContainer, cbNAT, cbSettings, cbStorage])
+        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 4
+        stack.frame = NSRect(x: 0, y: 0, width: 460, height: 96)
+        a.accessoryView = stack
+        a.addButton(withTitle: "Uninstall"); a.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+
+        engine.stopAndWait()
+        orch.uninstall(removeContainer: cbContainer.state == .on,
+                       removeNAT: cbNAT.state == .on,
+                       removeSettings: cbSettings.state == .on,
+                       removeStorage: cbStorage.state == .on) { _ in
+            LoginItem.set(false)
+            var trashed = false
+            do {
+                try FileManager.default.trashItem(at: Bundle.main.bundleURL, resultingItemURL: nil)
+                trashed = true
+            } catch {}
+            let b = NSAlert()
+            b.messageText = trashed ? "Uninstalled." : "Uninstalled (mostly)."
+            b.informativeText = trashed
+                ? "The app is in the Trash. Goodbye!"
+                : "Everything was removed, but the app couldn't be moved to the Trash automatically — drag \(Bundle.main.bundleURL.path) there yourself."
+            b.runModal()
+            NSApp.terminate(nil)
+        }
     }
     // Quit must actually reap the child detector so :5555 is released — never
     // leave an orphan fighting a manual detector for the port.

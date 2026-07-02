@@ -15,6 +15,13 @@
   orchestrator output, stack-status changes (only on change, not every 5s probe), and
   engine start/stop/crash-loop events. Both post-incident debug sessions were harder
   than needed without this.
+- **About panel** (menubar → About Frigate ANE…) — version/build, credits, log-file
+  location, GitHub + changelog links.
+- **Uninstaller** (menubar → Uninstall…) — symmetric teardown: stops the detector,
+  re-enables any manual launch agents disabled during takeover (undo manifest),
+  removes the login item, and moves the app to the Trash. Optional checkboxes:
+  remove the Frigate container, the NAT daemon (admin prompt), app settings +
+  keychain secrets, and — off by default — the recordings storage.
 - **Adopt picks up the existing storage path.** Importing a manual setup now reuses
   its recordings location: the running container's `/media/frigate` mount source
   (via `container inspect`), or the gist's `storage` dir next to `config` as a
