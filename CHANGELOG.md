@@ -3,6 +3,9 @@
 ## v1.3.2
 
 ### Fixed
+- **NAT showed ✕ on working manual setups.** The dashboard only checked for this
+  app's own `com.frigateane.nat.plist`; a manual install's NAT (e.g.
+  `com.frigate.nat` + its pf anchor) now also counts as configured.
 - **Idle CPU spin (~85% of a core).** The detector pipe's `readabilityHandler` was
   never cleared at EOF, so after the child exited GCD's fd monitor
   (`com.apple.NSFileHandle.fd_monitoring`) re-fired it forever — 328 CPU-minutes in

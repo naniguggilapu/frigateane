@@ -96,6 +96,23 @@ final class Orchestrator {
 
     private var networkingDir: URL { Bundle.main.resourceURL!.appendingPathComponent("networking") }
 
+    /// NAT is "configured" if ANY frigate NAT install is present — this app's
+    /// com.frigateane.nat OR a manual setup's (e.g. com.frigate.nat + its pf
+    /// anchor). Only checking our own plist showed ✕ on working manual setups.
+    func natInstalled() -> Bool {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: natPlistPath) { return true }
+        if let items = try? fm.contentsOfDirectory(atPath: "/Library/LaunchDaemons"),
+           items.contains(where: { $0.lowercased().contains("frigate") && $0.lowercased().contains("nat") }) {
+            return true
+        }
+        if let anchors = try? fm.contentsOfDirectory(atPath: "/etc/pf.anchors"),
+           anchors.contains(where: { $0.lowercased().contains("frigate") && $0.lowercased().contains("nat") }) {
+            return true
+        }
+        return false
+    }
+
     /// The frigate container's IP on the Apple-container bridge (from `container list`).
     func frigateIP() -> String? {
         let out = Shell.run("container list 2>/dev/null | grep -i frigate | grep -oE '([0-9]{1,3}\\.){3}[0-9]{1,3}' | head -1", timeout: 8)
@@ -438,7 +455,7 @@ final class Orchestrator {
                 st.imagePresent = Shell.run("container image list 2>/dev/null | grep -q frigate && echo yes || echo no", timeout: 10).out.contains("yes")
                 st.frigateRunning = Shell.run("container list 2>/dev/null | grep -q 'frigate.*running' && echo yes || echo no", timeout: 10).out.contains("yes")
             }
-            st.natConfigured = FileManager.default.fileExists(atPath: self.natPlistPath)
+            st.natConfigured = self.natInstalled()
             if st.containerCLI && !st.natConfigured {
                 st.notes.append("Container NAT networking not installed — the container may not reach LAN cameras/MQTT. Use “Install Networking”.")
             }
@@ -594,7 +611,7 @@ final class Orchestrator {
             self.log("Ensuring container system is running…")
             _ = Shell.run("container system start 2>&1", timeout: 30)
 
-            if !FileManager.default.fileExists(atPath: self.natPlistPath) {
+            if !self.natInstalled() {
                 self.log("Note: NAT networking not installed — container may not reach the LAN. Use “Install Networking”.")
             }
 
