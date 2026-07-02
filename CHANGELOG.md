@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.3.3
+
+### Fixed
+- **Detector no longer blind-launches into a busy port.** When something else owns
+  the ZMQ endpoint (typically the manual setup's `com.frigate.detector`), the child
+  bound-and-died three times ("Address already in use") before backoff paused it.
+  The app now checks the port first, names the owning process (from `lsof`), and
+  explains that coexisting is fine — plus the exact `launchctl` commands to disable
+  the manual detector if you want this app to own it. Menubar shows
+  "port busy (<process>)".
+
 ## v1.3.2
 
 ### Fixed

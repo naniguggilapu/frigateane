@@ -33,8 +33,39 @@ final class Engine {
         FileManager.default.isExecutableFile(atPath: pythonURL.path)
     }
 
+    /// Who is listening on a TCP port (name, pid) — nil if nobody.
+    private func portOwner(_ port: Int) -> (name: String, pid: Int32)? {
+        let r = Shell.run("lsof -nP -iTCP:\(port) -sTCP:LISTEN 2>/dev/null | awk 'NR==2{print $1, $2}'", timeout: 6)
+        let parts = r.out.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ")
+        guard parts.count >= 2, let pid = Int32(parts[1]) else { return nil }
+        return (String(parts[0]), pid)
+    }
+
+    private var endpointPort: Int {
+        Int(endpoint.split(separator: ":").last.map(String.init) ?? "") ?? 5555
+    }
+
     func start() {
         guard !running, isInstalled else { return }
+        // Preflight: if someone else already owns the endpoint, name them and
+        // don't launch — otherwise the child binds-and-dies three times
+        // ("Address already in use") before the crash-loop backoff kicks in.
+        // Typical cause: the manual setup's detector (com.frigate.detector).
+        if let owner = portOwner(endpointPort), owner.pid != process?.processIdentifier {
+            FileLog.write("engine: not starting — :\(endpointPort) owned by \(owner.name) (pid \(owner.pid))")
+            onLog?("""
+                Detector not started — port \(endpointPort) is already in use by \
+                \(owner.name) (pid \(owner.pid)). That's usually the manual setup's \
+                detector (com.frigate.detector), which is fine: Frigate keeps working \
+                with it. To have THIS app run the detector instead, disable the manual \
+                one first (launchctl bootout gui/$UID/com.frigate.detector && \
+                launchctl disable gui/$UID/com.frigate.detector), then press Start Detector.
+
+                """)
+            provider = "port busy (\(owner.name))"
+            onState?()
+            return
+        }
         let p = Process()
         p.executableURL = pythonURL
         p.arguments = [scriptPath, "--endpoint", endpoint, "--model", "AUTO"]
