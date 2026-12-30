@@ -77,6 +77,14 @@ class Detector:
             providers = pick_providers(self.prefer_coreml)
             t0 = time.time()
             so = ort.SessionOptions()
+            # Let CPU workers sleep between Core ML partitions and camera frames.
+            if (
+                self.prefer_coreml
+                and "CoreMLExecutionProvider" in ort.get_available_providers()
+                and os.environ.get("FRIGATE_ANE_ALLOW_SPINNING") != "1"
+            ):
+                so.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                so.add_session_config_entry("session.inter_op.allow_spinning", "0")
             if os.environ.get("ORT_VERBOSE") == "1":
                 so.log_severity_level = 0
             self.session = ort.InferenceSession(str(path), sess_options=so, providers=providers)
