@@ -128,6 +128,14 @@ ultralytics) if one isn't present — so the bundled engine runs on any Apple-Si
 Settings live in `~/Library/Application Support/FrigateANE/config.json`. No secrets
 are committed to the repo.
 
+### Detector CPU usage
+
+The Core ML detector disables [ONNX Runtime worker spinning](https://onnxruntime.ai/docs/performance/tune-performance/threading.html)
+by default. This can reduce CPU usage at the cost of higher inference latency.
+To restore ONNX Runtime defaults, quit the app and launch it with
+`open --env FRIGATE_ANE_ALLOW_SPINNING=1 ~/Applications/FrigateANEDetector.app`.
+The engine's `--no-coreml` mode keeps its existing defaults.
+
 ## Networking (container ↔ LAN)
 
 Frigate runs inside Apple's `container` VM on subnet `192.168.64.0/24`. To reach LAN
